@@ -7,7 +7,9 @@
  *   3. YouTube     轻量路线：Innertube guide 接口（约 3KB），
  *                  visitorData 里编码了 YouTube 按出口 IP 判定的国家，
  *                  不再拉约 1MB 的 Premium 页面，避免超时。
- *   4. Google      google.com 跳转域名 + Maps Timeline 状态码。
+ *   4. Google      google.com 跳转域名 + 条款页 Country version
+ *                  + Maps Timeline 状态码。没跳转不等于判定 US，
+ *                  多数地区 Google 不跳域名、只在页脚显示判定国家。
  *                  送中不只是跳香港：Google / YouTube 判定地区只要和
  *                  节点地区（节点名旗帜/国名优先，其次 IPPure 地区）
  *                  不符合，就算送中。
@@ -188,42 +190,83 @@ function flagEmoji(cc) {
          String.fromCharCode(0xD83C, 0xDDE6 + cc.charCodeAt(1) - 65);
 }
 
-// google 跳转域名 -> Google 判定地区（google.com 未跳其他域名按 US）
-function googleCountryFrom(loc, status) {
-  if (!loc) return status ? "US" : "";
+// google 跳转域名 -> Google 判定地区。
+// 注意：没跳转不等于判定 US。Google 现在多数地区都不跳国家域名，
+// 直接在 google.com 页脚显示判定国家（如「日本」），所以无跳转时返回未知，
+// 再靠下面的 Country version 确认，绝不默认 US。
+function googleCountryFrom(loc) {
+  if (!loc) return "";
   const host = loc.replace(/^https?:\/\//, "").split("/")[0].toLowerCase();
-  if (host === "www.google.com" || host === "google.com") return "US";
+  if (host === "www.google.com" || host === "google.com") return "";
   const m = host.match(/google\.(?:com\.|co\.)?([a-z]{2})$/);
   if (!m) return "";
   return m[1] === "uk" ? "GB" : m[1].toUpperCase();
 }
 
+const COUNTRY_NAME = {
+  "United States": "US", "Japan": "JP", "Hong Kong": "HK", "China": "CN",
+  "Taiwan": "TW", "Singapore": "SG", "South Korea": "KR", "Korea": "KR",
+  "United Kingdom": "GB", "Germany": "DE", "France": "FR", "Canada": "CA",
+  "Australia": "AU", "Netherlands": "NL", "Switzerland": "CH", "India": "IN",
+  "Thailand": "TH", "Vietnam": "VN", "Philippines": "PH", "Malaysia": "MY",
+  "Indonesia": "ID", "Russia": "RU", "Turkey": "TR", "Türkiye": "TR",
+  "Brazil": "BR", "Mexico": "MX", "Spain": "ES", "Italy": "IT",
+  "Poland": "PL", "Sweden": "SE", "Norway": "NO", "Denmark": "DK",
+  "Finland": "FI", "Ireland": "IE", "Portugal": "PT", "Greece": "GR",
+  "Czech Republic": "CZ", "Czechia": "CZ", "Hungary": "HU", "Romania": "RO",
+  "Ukraine": "UA", "Israel": "IL", "United Arab Emirates": "AE",
+  "Saudi Arabia": "SA", "Egypt": "EG", "South Africa": "ZA", "Chile": "CL",
+  "Argentina": "AR", "Colombia": "CO", "Peru": "PE", "Pakistan": "PK",
+  "Bangladesh": "BD", "Sri Lanka": "LK", "Nepal": "NP", "Kazakhstan": "KZ",
+  "New Zealand": "NZ", "Austria": "AT", "Belgium": "BE", "Macao": "MO",
+  "Macau": "MO"
+};
+
 async function checkGoogle(nodeCountry) {
-  const resp = await $task.fetch({
-    url: "https://www.google.com/",
-    opts: { policy: policy, redirection: false },
-    timeout: 10000,
-    headers: { "User-Agent": UA, "Accept-Language": "en-US,en;q=0.9" },
-  });
-  let loc = "";
-  const headers = resp.headers || {};
-  for (const k in headers) {
-    if (k.toLowerCase() === "location") loc = headers[k] || "";
-  }
-  const region = googleCountryFrom(loc, resp.statusCode);
-  if (!region) throw new Error("no google region");
-  if (region !== nodeCountry) return region;
-  // 跳转地区对得上时再看 Timeline，400 说明 Google 实际判成中国区
+  const headers = { "User-Agent": UA, "Accept-Language": "en-US,en;q=0.9" };
+  // 1) google.com 跳转域名（跳 .hk 等说明判定到对应地区）
+  try {
+    const resp = await $task.fetch({
+      url: "https://www.google.com/",
+      opts: { policy: policy, redirection: false },
+      timeout: 10000,
+      headers: headers,
+    });
+    let loc = "";
+    const respHeaders = resp.headers || {};
+    for (const k in respHeaders) {
+      if (k.toLowerCase() === "location") loc = respHeaders[k] || "";
+    }
+    const region = googleCountryFrom(loc);
+    if (region && region !== nodeCountry) return region;
+  } catch (e) {}
+  // 2) 条款页的 Country version：Google 按出口 IP 判定的国家，
+  //    和 google.com 页脚显示的国家是同一套判定
+  let region = "";
+  try {
+    const resp = await $task.fetch({
+      url: "https://policies.google.com/terms?hl=en",
+      opts: { policy: policy },
+      timeout: 10000,
+      headers: headers,
+    });
+    const body = resp.body || "";
+    const m = body.match(/Country version:\s*(?:<[^>]+>\s*)*([A-Za-z][A-Za-z .'-]+)/);
+    if (m && COUNTRY_NAME[m[1].trim()]) region = COUNTRY_NAME[m[1].trim()];
+  } catch (e) {}
+  if (region && region !== nodeCountry) return region;
+  // 3) Maps Timeline：400 说明 Google 实际判成中国区
   try {
     const tl = await $task.fetch({
       url: "https://www.google.com/maps/timeline",
       opts: { policy: policy, redirection: false },
       timeout: 10000,
-      headers: { "User-Agent": UA, "Accept-Language": "en-US,en;q=0.9" },
+      headers: headers,
     });
     if (tl.statusCode === 400) return "CN";
   } catch (e) {}
-  return region;
+  if (region) return region;
+  throw new Error("no google region");
 }
 
 (async () => {
